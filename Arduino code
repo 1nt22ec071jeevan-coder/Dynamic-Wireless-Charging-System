@@ -1,0 +1,403 @@
+// =====================================================
+// WIRELESS POWER TRANSFER - 6 COIL SYSTEM
+// SAFE / STABLE VERSION
+//
+// Arduino UNO
+// 6 IR Sensors
+// 6 Relays
+// 6 LEDs
+//
+// IMPORTANT:
+// Only ONE coil is activated at a time.
+// This prevents excessive loading of the ZVS driver.
+// =====================================================
+
+
+// =====================================================
+// IR SENSOR PINS
+// =====================================================
+
+#define IR1 A0
+#define IR2 A1
+#define IR3 A2
+#define IR4 A3
+#define IR5 A4
+#define IR6 A5
+
+
+// =====================================================
+// RELAY PINS
+// =====================================================
+
+#define RELAY1 2
+#define RELAY2 3
+#define RELAY3 4
+#define RELAY4 5
+#define RELAY5 6
+#define RELAY6 7
+
+
+// =====================================================
+// LED PINS
+// =====================================================
+
+#define LED1 8
+#define LED2 9
+#define LED3 10
+#define LED4 11
+#define LED5 12
+#define LED6 13
+
+
+// =====================================================
+// SETTINGS
+// =====================================================
+
+// Relay module is ACTIVE LOW
+#define RELAY_ON  LOW
+#define RELAY_OFF HIGH
+
+// IR sensor logic
+#define OBJECT_DETECTED LOW
+#define NO_OBJECT HIGH
+
+// Debounce time
+#define DEBOUNCE_TIME 50
+
+// Small safety gap when changing coils
+#define RELAY_SWITCH_DELAY 100
+
+
+// =====================================================
+// ARRAYS
+// =====================================================
+
+const byte irPins[6] = {
+  IR1, IR2, IR3, IR4, IR5, IR6
+};
+
+const byte relayPins[6] = {
+  RELAY1, RELAY2, RELAY3,
+  RELAY4, RELAY5, RELAY6
+};
+
+const byte ledPins[6] = {
+  LED1, LED2, LED3,
+  LED4, LED5, LED6
+};
+
+
+// =====================================================
+// VARIABLES
+// =====================================================
+
+// Currently active coil
+int activeCoil = -1;
+
+// Last detected sensor state
+byte lastSensorState[6];
+
+// Time when sensor state changed
+unsigned long sensorChangeTime[6];
+
+// Relay switching control
+bool switchingRelay = false;
+
+unsigned long relayOffTime = 0;
+
+int pendingCoil = -1;
+
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+
+  Serial.begin(9600);
+
+  Serial.println();
+  Serial.println("======================================");
+  Serial.println("6 COIL WIRELESS POWER TRANSFER");
+  Serial.println("SAFE MULTI-COIL CONTROLLER");
+  Serial.println("======================================");
+
+
+  // ---------------------------------------------------
+  // IR SENSOR SETUP
+  // ---------------------------------------------------
+
+  for (int i = 0; i < 6; i++) {
+
+    pinMode(irPins[i], INPUT);
+
+    lastSensorState[i] = digitalRead(irPins[i]);
+
+    sensorChangeTime[i] = millis();
+  }
+
+
+  // ---------------------------------------------------
+  // RELAY + LED SETUP
+  // ---------------------------------------------------
+
+  for (int i = 0; i < 6; i++) {
+
+    pinMode(relayPins[i], OUTPUT);
+    pinMode(ledPins[i], OUTPUT);
+
+    // SAFE STARTUP
+    digitalWrite(relayPins[i], RELAY_OFF);
+    digitalWrite(ledPins[i], LOW);
+  }
+
+
+  // ---------------------------------------------------
+  // EXTRA SAFETY
+  // ---------------------------------------------------
+
+  allCoilsOff();
+
+  delay(500);
+
+  Serial.println("All coils OFF");
+  Serial.println("System Ready");
+  Serial.println("--------------------------------------");
+}
+
+
+// =====================================================
+// MAIN LOOP
+// =====================================================
+
+void loop() {
+
+  // ---------------------------------------------------
+  // If we are waiting during relay switching
+  // ---------------------------------------------------
+
+  if (switchingRelay) {
+
+    if (millis() - relayOffTime >= RELAY_SWITCH_DELAY) {
+
+      switchingRelay = false;
+
+      if (pendingCoil >= 0) {
+
+        activateCoil(pendingCoil);
+
+        pendingCoil = -1;
+      }
+    }
+
+    return;
+  }
+
+
+  // ---------------------------------------------------
+  // Check sensors
+  // ---------------------------------------------------
+
+  int detectedCoil = getDetectedCoil();
+
+
+  // ---------------------------------------------------
+  // No object detected
+  // ---------------------------------------------------
+
+  if (detectedCoil == -1) {
+
+    if (activeCoil != -1) {
+
+      Serial.println("No vehicle detected");
+      Serial.println("All coils OFF");
+
+      allCoilsOff();
+
+      activeCoil = -1;
+    }
+
+    return;
+  }
+
+
+  // ---------------------------------------------------
+  // Object detected
+  // ---------------------------------------------------
+
+  if (detectedCoil != activeCoil) {
+
+    Serial.print("Vehicle detected at Coil ");
+    Serial.println(detectedCoil + 1);
+
+
+    // -------------------------------------------------
+    // If another coil is already ON
+    // turn it OFF first
+    // -------------------------------------------------
+
+    if (activeCoil != -1) {
+
+      Serial.print("Switching Coil ");
+      Serial.print(activeCoil + 1);
+      Serial.println(" OFF");
+
+      allCoilsOff();
+
+      activeCoil = -1;
+
+      pendingCoil = detectedCoil;
+
+      switchingRelay = true;
+
+      relayOffTime = millis();
+
+      return;
+    }
+
+
+    // -------------------------------------------------
+    // No coil currently ON
+    // Activate detected coil
+    // -------------------------------------------------
+
+    activateCoil(detectedCoil);
+  }
+}
+
+
+// =====================================================
+// GET DETECTED COIL
+// =====================================================
+//
+// Returns:
+// 0 = Coil 1
+// 1 = Coil 2
+// ...
+// 5 = Coil 6
+// -1 = No object
+//
+// If multiple sensors detect simultaneously,
+// the FIRST detected coil gets priority.
+// =====================================================
+
+int getDetectedCoil() {
+
+  unsigned long currentTime = millis();
+
+  for (int i = 0; i < 6; i++) {
+
+    byte currentState = digitalRead(irPins[i]);
+
+
+    // -----------------------------------------------
+    // Sensor state changed
+    // -----------------------------------------------
+
+    if (currentState != lastSensorState[i]) {
+
+      lastSensorState[i] = currentState;
+
+      sensorChangeTime[i] = currentTime;
+    }
+
+
+    // -----------------------------------------------
+    // Check stable state
+    // -----------------------------------------------
+
+    if (currentTime - sensorChangeTime[i] >= DEBOUNCE_TIME) {
+
+      if (currentState == OBJECT_DETECTED) {
+
+        return i;
+      }
+    }
+  }
+
+  return -1;
+}
+
+
+// =====================================================
+// ACTIVATE ONE COIL
+// =====================================================
+
+void activateCoil(int coil) {
+
+  // Safety: turn everything OFF first
+  allCoilsOff();
+
+  delay(20);
+
+
+  // Turn ON selected relay
+  digitalWrite(relayPins[coil], RELAY_ON);
+
+
+  // Turn ON corresponding LED
+  digitalWrite(ledPins[coil], HIGH);
+
+
+  activeCoil = coil;
+
+
+  Serial.print("=================================");
+  Serial.println();
+
+  Serial.print("COIL ");
+  Serial.print(coil + 1);
+  Serial.println(" ACTIVATED");
+
+  Serial.println("Wireless Power ON");
+
+  Serial.print("Relay: ");
+  Serial.print(coil + 1);
+  Serial.println(" ON");
+
+  Serial.println("=================================");
+}
+
+
+// =====================================================
+// TURN ALL COILS OFF
+// =====================================================
+
+void allCoilsOff() {
+
+  for (int i = 0; i < 6; i++) {
+
+    digitalWrite(relayPins[i], RELAY_OFF);
+
+    digitalWrite(ledPins[i], LOW);
+  }
+}
+
+
+// =====================================================
+// OPTIONAL SERIAL DEBUG
+// =====================================================
+//
+// Open Serial Monitor at 9600 baud.
+// =====================================================
+
+void printSensorStatus() {
+
+  Serial.println("Sensor Status:");
+
+  for (int i = 0; i < 6; i++) {
+
+    Serial.print("IR");
+    Serial.print(i + 1);
+    Serial.print(" = ");
+
+    if (digitalRead(irPins[i]) == OBJECT_DETECTED) {
+      Serial.println("OBJECT");
+    }
+    else {
+      Serial.println("CLEAR");
+    }
+  }
+
+  Serial.println();
+}

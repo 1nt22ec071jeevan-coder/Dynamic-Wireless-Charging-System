@@ -1,0 +1,613 @@
+// =====================================================
+// SMART EV ROBOT PRO - ULTIMATE VERSION (PRODUCTION)
+// + DABBLE BLUETOOTH DUAL CONTROL
+// + ADVANCED BATTERY FILTERING & PIECEWISE TELEMETRY
+// + DELAYED LOW VOLTAGE CUTOFF (9.0V) & AUTO-RECONNECT
+// + ZERO HEAP FRAGMENTATION & FAILSAFE LOGIC
+// =====================================================
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <Adafruit_INA219.h>
+#include <BluetoothSerial.h>
+#include <DabbleESP32.h>
+
+const char* ssid = "C";
+const char* password = "12345678";
+
+WebServer server(80);
+
+// ================= LCD + INA =================
+#define SDA_LCD 25
+#define SCL_LCD 26
+#define SDA_INA 22
+#define SCL_INA 21
+
+LiquidCrystal_I2C lcd(0x27,16,2);
+Adafruit_INA219 ina219;
+
+// ================= LED =================
+#define RED_LED     27
+#define YELLOW_LED  14
+#define GREEN_LED   13
+#define BLUE_LED    2  
+
+// ================= MOTOR =================
+#define ENA 32
+#define IN1 18
+#define IN2 19
+#define ENB 33
+#define IN3 15
+#define IN4 4
+
+#define PWM_FREQ 1000
+#define PWM_RESOLUTION 8
+#define PWM_CHANNEL_A 0
+#define PWM_CHANNEL_B 1
+
+int motorSpeed = 180;
+bool emergencyStop = false;
+bool manualEStopActive = false; 
+
+// ================= SENSORS & FILTERING =================
+float voltage = 0;
+float current_mA = 0;
+float power_mW = 0;
+int batteryPercent = 0;
+
+#define NUM_SAMPLES 20
+float volSamples[NUM_SAMPLES];
+int volIndex = 0;
+bool volFilled = false;
+float filteredVoltage = 12.0;
+
+// ENUM implementation for state tracking
+enum RobotState { STOPPED, FORWARD, BACKWARD, LEFT, RIGHT };
+RobotState robotState = STOPPED;
+
+const char* chargeStatus = "⏸ Idle";
+const char* batteryIcon = "🔋 100%";
+const char* batteryStatus = "🟢 Good Charge";
+const char* batteryWarning = "";
+
+// Hardware Timers
+unsigned long lastSensorPoll = 0;
+unsigned long lastValidSensorTime = 0; 
+unsigned long lastBatteryUpdate = 0;
+unsigned long lastWiFiRetryTime = 0;
+unsigned long lowVoltageStartTime = 0;
+unsigned long speedTimer = 0; 
+bool isLowVoltageTimerRunning = false;
+
+// Helper to convert Enum to String for JSON
+const char* getDirectionString() {
+  switch(robotState) {
+    case FORWARD: return "FORWARD";
+    case BACKWARD: return "BACKWARD";
+    case LEFT: return "LEFT";
+    case RIGHT: return "RIGHT";
+    default: return "STOP";
+  }
+}
+
+// =====================================================
+// HTML (ADVANCED DASHBOARD)
+// =====================================================
+const char webpageHTML[] PROGMEM = R"=====(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SMART EV ROBOT</title>
+<style>
+body { margin:0; background:#0f172a; font-family:Arial; color:white; text-align:center; }
+.header { background:#111827; padding:16px; font-size:22px; color:#38bdf8; font-weight:bold; }
+.card { background:#1e293b; margin:12px auto; padding:16px; border-radius:16px; width:92%; max-width:380px; border:1px solid #334155; box-shadow:0 10px 25px rgba(0,0,0,0.5); }
+.data-row { display:flex; justify-content:space-between; font-size:1.1rem; margin-bottom:12px; border-bottom:1px solid #334155; padding-bottom:8px; }
+.data-row:last-child { margin-bottom:0; border-bottom:none; padding-bottom:0; }
+.label { color:#94a3b8; font-weight:bold; }
+.val-v { color:#38bdf8; font-weight:bold; }
+.val-i { color:#facc15; font-weight:bold; }
+.val-p { color:#fb7185; font-weight:bold; }
+.warn { color:#ef4444; font-weight:bold; font-size:1.2rem; margin-bottom:15px; animation:blink 1s infinite; }
+@keyframes blink { 50% { opacity:0; } }
+.joystick { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; width:220px; height:220px; margin:20px auto; }
+.btn { width:70px; height:70px; border:none; border-radius:12px; font-size:26px; background:#2563eb; color:white; box-shadow:0 5px 0 #1e40af; touch-action:manipulation; transition:0.1s; }
+.btn:active { transform:translateY(5px); box-shadow:0 0 0 #1e40af; }
+.stop { background:#ef4444; box-shadow:0 5px 0 #9f1239; }
+.stop:active { transform:translateY(5px); box-shadow:0 0 0 #9f1239; }
+.empty { background:transparent; border:none; box-shadow:none; }
+.emergency { width:100%; height:60px; background:#dc2626; border:none; border-radius:12px; font-size:22px; color:white; font-weight:bold; margin-top:15px; box-shadow:0 5px 0 #7f1d1d; transition:0.1s; }
+.emergency:active { transform:translateY(5px); box-shadow:0 0 0 #7f1d1d; }
+.reset { background:#eab308; box-shadow:0 5px 0 #a16207; }
+.reset:active { box-shadow:0 0 0 #a16207; }
+.slider { width:95%; margin-top:15px; }
+hr { border-color:#334155; margin:15px 0; }
+</style>
+</head>
+<body>
+<div class="header">⚡ SMART EV ROBOT</div>
+<div class="card">
+  <h2><span id="batteryIcon">🔋 100%</span> | <span id="battery">0</span>%</h2>
+  <div id="warn" class="warn"></div>
+  <div class="data-row"><span class="label">Voltage</span> <span class="val-v"><span id="voltage">0.00</span> V</span></div>
+  <div class="data-row"><span class="label">Current</span> <span class="val-i"><span id="current">0</span> mA</span></div>
+  <div class="data-row"><span class="label">Power</span> <span class="val-p"><span id="power">0</span> mW</span></div>
+  <hr>
+  <div class="data-row"><span class="label">State</span> <span class="val-v" id="charge">⏸ Idle</span></div>
+  <div class="data-row"><span class="label">Battery Status</span> <span class="val-v" id="batStat">🟢 Good Charge</span></div>
+  <div class="data-row"><span class="label">WiFi</span> <span class="val-v" id="wifi">🟢 Connected</span></div>
+  <div class="data-row"><span class="label">Bluetooth</span> <span class="val-v" id="bt">🔴 Disconnected</span></div>
+</div>
+<div class="card">
+  <div class="data-row"><span class="label">Robot Action</span> <span class="val-i" id="direction">STOP</span></div>
+  <div class="data-row"><span class="label">Speed Limit</span> <span class="val-v" id="speedText">180</span></div>
+  <div class="joystick">
+    <button class="btn empty"></button>
+    <button class="btn" ontouchstart="send('forward')" onmousedown="send('forward')" ontouchend="send('stop')" onmouseup="send('stop')" onmouseleave="send('stop')" ontouchcancel="send('stop')">&uarr;</button>
+    <button class="btn empty"></button>
+    <button class="btn" ontouchstart="send('left')" onmousedown="send('left')" ontouchend="send('stop')" onmouseup="send('stop')" onmouseleave="send('stop')" ontouchcancel="send('stop')">&larr;</button>
+    <button class="btn stop" onclick="send('stop')">■</button>
+    <button class="btn" ontouchstart="send('right')" onmousedown="send('right')" ontouchend="send('stop')" onmouseup="send('stop')" onmouseleave="send('stop')" ontouchcancel="send('stop')">&rarr;</button>
+    <button class="btn empty"></button>
+    <button class="btn" ontouchstart="send('backward')" onmousedown="send('backward')" ontouchend="send('stop')" onmouseup="send('stop')" onmouseleave="send('stop')" ontouchcancel="send('stop')">&darr;</button>
+    <button class="btn empty"></button>
+  </div>
+  <input type="range" min="0" max="255" value="180" onchange="changeSpeed(this.value)" oninput="document.getElementById('speedText').innerHTML=this.value" class="slider">
+  
+  <div style="display:flex; gap:10px;">
+    <button class="emergency" onclick="send('estop_on')">🚨 E-STOP</button>
+    <button class="emergency reset" onclick="send('estop_off')">🔄 RESET</button>
+  </div>
+</div>
+<script>
+function send(cmd) { fetch('/'+cmd); }
+function changeSpeed(val) { fetch('/speed?val='+val); }
+function updateData() {
+  fetch('/data')
+    .then(r => r.json())
+    .then(d => {
+      document.getElementById("voltage").innerHTML = d.voltage.toFixed(2);
+      document.getElementById("current").innerHTML = Math.round(d.current);
+      document.getElementById("power").innerHTML = Math.round(d.power);
+      document.getElementById("battery").innerHTML = d.battery;
+      document.getElementById("batteryIcon").innerHTML = d.icon;
+      document.getElementById("warn").innerHTML = d.warn;
+      document.getElementById("warn").style.display = d.warn === "" ? "none" : "block";
+      document.getElementById("charge").innerHTML = d.charge;
+      document.getElementById("batStat").innerHTML = d.batStat;
+      document.getElementById("direction").innerHTML = d.direction;
+      document.getElementById("speedText").innerHTML = d.speed;
+      document.getElementById("bt").innerHTML = (d.bt == "1") ? "🟢 Connected" : "🔴 Disconnected";
+      document.getElementById("wifi").innerHTML = (d.wifi == "1") ? "🟢 Connected" : "🔴 Disconnected";
+      
+      setTimeout(updateData, 500);
+    }).catch(e => { setTimeout(updateData, 1000); });
+}
+setTimeout(updateData, 500); 
+</script>
+</body>
+</html>
+)=====";
+
+// =====================================================
+// SAFE MOTOR CONTROL (With PWM Safety Deadband)
+// =====================================================
+void stopMotors(){
+  robotState = STOPPED;
+  ledcWrite(PWM_CHANNEL_A,0);
+  ledcWrite(PWM_CHANNEL_B,0);
+  digitalWrite(IN1,LOW); digitalWrite(IN2,LOW);
+  digitalWrite(IN3,LOW); digitalWrite(IN4,LOW);
+}
+
+void triggerEmergencyStop() {
+  emergencyStop = true;
+  stopMotors();
+}
+
+void forceDeadband() {
+  ledcWrite(PWM_CHANNEL_A, 0); 
+  ledcWrite(PWM_CHANNEL_B, 0);
+  digitalWrite(IN1,LOW); digitalWrite(IN2,LOW);
+  digitalWrite(IN3,LOW); digitalWrite(IN4,LOW);
+  delayMicroseconds(50);
+}
+
+void forward(){
+  if(emergencyStop) return;
+  robotState = FORWARD;
+  forceDeadband();
+  digitalWrite(IN1,HIGH); digitalWrite(IN3,HIGH);
+  ledcWrite(PWM_CHANNEL_A,motorSpeed);
+  ledcWrite(PWM_CHANNEL_B,motorSpeed);
+}
+
+void backward(){
+  if(emergencyStop) return;
+  robotState = BACKWARD;
+  forceDeadband();
+  digitalWrite(IN2,HIGH); digitalWrite(IN4,HIGH);
+  ledcWrite(PWM_CHANNEL_A,motorSpeed);
+  ledcWrite(PWM_CHANNEL_B,motorSpeed);
+}
+
+void left(){
+  if(emergencyStop) return;
+  robotState = LEFT;
+  forceDeadband();
+  digitalWrite(IN2,HIGH); digitalWrite(IN3,HIGH);
+  ledcWrite(PWM_CHANNEL_A,motorSpeed);
+  ledcWrite(PWM_CHANNEL_B,motorSpeed);
+}
+
+void right(){
+  if(emergencyStop) return;
+  robotState = RIGHT;
+  forceDeadband();
+  digitalWrite(IN1,HIGH); digitalWrite(IN4,HIGH);
+  ledcWrite(PWM_CHANNEL_A,motorSpeed);
+  ledcWrite(PWM_CHANNEL_B,motorSpeed);
+}
+
+void resetEmergencyIfNeeded(){
+  if(manualEStopActive) return; // STRICT SAFETY: Neutral joystick cannot override manual E-stop
+  
+  // HYSTERESIS LOGIC: Cutoff at 9.0V, requires 9.5V to reset
+  if(emergencyStop && filteredVoltage >= 9.5 && !isLowVoltageTimerRunning) { 
+    emergencyStop = false;
+  }
+}
+
+// =====================================================
+// WEB HANDLERS
+// =====================================================
+void handleRoot(){ 
+  server.send_P(200,"text/html", webpageHTML); 
+}
+
+// Discrete State Handlers (Idempotent)
+void handleEStopOn(){
+  manualEStopActive = true; 
+  triggerEmergencyStop();
+  server.send(200,"text/plain","ESTOP_ON");
+}
+
+void handleEStopOff(){
+  manualEStopActive = false; 
+  emergencyStop = false;
+  server.send(200,"text/plain","ESTOP_OFF");
+}
+
+void handleData(){
+  char jsonBuffer[1024]; 
+  const char* wifiState = (WiFi.status() == WL_CONNECTED) ? "1" : "0";
+
+  snprintf(jsonBuffer, sizeof(jsonBuffer),
+    "{\"voltage\":%.2f,\"current\":%.0f,\"power\":%.0f,\"battery\":%d,\"direction\":\"%s\",\"charge\":\"%s\",\"batStat\":\"%s\",\"warn\":\"%s\",\"icon\":\"%s\",\"speed\":%d,\"bt\":\"%s\",\"wifi\":\"%s\"}",
+    filteredVoltage, current_mA, power_mW, batteryPercent,
+    getDirectionString(), chargeStatus, batteryStatus, batteryWarning, batteryIcon,
+    motorSpeed, Dabble.isAppConnected() ? "1" : "0", wifiState);
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200,"application/json", jsonBuffer);
+}
+
+void handleForward(){ resetEmergencyIfNeeded(); forward(); server.send(200,"OK"); }
+void handleBackward(){ resetEmergencyIfNeeded(); backward(); server.send(200,"OK"); }
+void handleLeft(){ resetEmergencyIfNeeded(); left(); server.send(200,"OK"); }
+void handleRight(){ resetEmergencyIfNeeded(); right(); server.send(200,"OK"); }
+void handleStop(){ stopMotors(); server.send(200,"OK"); }
+void handleSpeed(){
+  if(server.hasArg("val")){
+    motorSpeed = constrain(server.arg("val").toInt(),0,255);
+  }
+  server.send(200,"OK");
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+void setup(){
+  Serial.begin(115200);
+
+  pinMode(IN1,OUTPUT); pinMode(IN2,OUTPUT);
+  pinMode(IN3,OUTPUT); pinMode(IN4,OUTPUT);
+  digitalWrite(IN1,LOW); digitalWrite(IN2,LOW);
+  digitalWrite(IN3,LOW); digitalWrite(IN4,LOW);
+  
+  ledcSetup(PWM_CHANNEL_A,PWM_FREQ,PWM_RESOLUTION);
+  ledcSetup(PWM_CHANNEL_B,PWM_FREQ,PWM_RESOLUTION);
+  ledcAttachPin(ENA,PWM_CHANNEL_A);
+  ledcAttachPin(ENB,PWM_CHANNEL_B);
+  stopMotors(); 
+
+  Wire.begin(SDA_LCD,SCL_LCD);
+  Wire.setTimeOut(100); 
+
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+  lcd.setCursor(0,0);
+  lcd.print("Booting System..");
+
+  Wire1.begin(SDA_INA,SCL_INA);
+  Wire1.setTimeOut(100); 
+  if (ina219.begin(&Wire1)) {
+    for (int i = 0; i < NUM_SAMPLES; i++) {
+      float startupV = ina219.getBusVoltage_V() + (ina219.getShuntVoltage_mV() / 1000.0);
+      volSamples[i] = isnan(startupV) ? 12.0 : startupV; 
+      delay(2);
+    }
+    filteredVoltage = volSamples[0];
+    volFilled = true;
+    lastValidSensorTime = millis();
+  } else {
+    // CRITICAL FIX: Lockout system if hardware sensor is completely dead on boot
+    batteryWarning = "🚨 INA219 FAIL";
+    triggerEmergencyStop();
+  }
+
+  pinMode(RED_LED,OUTPUT);
+  pinMode(YELLOW_LED,OUTPUT);
+  pinMode(GREEN_LED,OUTPUT);
+  pinMode(BLUE_LED, OUTPUT);
+  digitalWrite(BLUE_LED, LOW);
+
+  Dabble.begin("SMART_EV_ROBOT");
+
+  // Removed AP mode, standard STA initialization
+  WiFi.begin(ssid, password);
+  int wifiAttempts = 0;
+  lcd.setCursor(0,1);
+  lcd.print("WiFi Connecting.");
+  
+  while(WiFi.status() != WL_CONNECTED && wifiAttempts < 20) { 
+    delay(400); 
+    wifiAttempts++;
+  }
+
+  lcd.clear();
+  lcd.setCursor(0,0);
+  if(WiFi.status() == WL_CONNECTED) {
+    lcd.print("WiFi Connected");
+    lcd.setCursor(0,1);
+    lcd.print(WiFi.localIP());
+  } else {
+    lcd.print("WiFi Offline");
+    lcd.setCursor(0,1);
+    lcd.print("Standalone Mode ");
+  }
+  delay(2000);
+
+  server.on("/",handleRoot);
+  server.on("/data",handleData);
+  server.on("/forward",handleForward);
+  server.on("/backward",handleBackward);
+  server.on("/left",handleLeft);
+  server.on("/right",handleRight);
+  server.on("/stop",handleStop);
+  server.on("/estop_on", handleEStopOn);
+  server.on("/estop_off", handleEStopOff);
+  server.on("/speed",handleSpeed);
+  
+  server.begin();
+  lastSensorPoll = millis();
+}
+
+// =====================================================
+// LOOP
+// =====================================================
+void loop(){
+  server.handleClient();
+  unsigned long now = millis();
+
+  // ================= WIFI AUTO-RECONNECT =================
+  if (WiFi.status() != WL_CONNECTED) {
+    if (now - lastWiFiRetryTime >= 30000) {  
+      lastWiFiRetryTime = now;
+      WiFi.disconnect();
+      WiFi.begin(ssid, password);
+    }
+  }
+
+  // ================= DABBLE BLUETOOTH CONTROL =================
+  Dabble.processInput();
+
+  if(Dabble.isAppConnected()) digitalWrite(BLUE_LED, HIGH);
+  else digitalWrite(BLUE_LED, LOW);
+
+  static bool btDriving = false;
+  if(Dabble.isAppConnected()) {
+    
+    bool controlsActive = GamePad.isUpPressed() || GamePad.isDownPressed() || GamePad.isLeftPressed() || GamePad.isRightPressed();
+    
+    // Safety Reset: Only allow reset when controls are in neutral
+    if(!controlsActive) {
+      resetEmergencyIfNeeded();
+    }
+    
+    if(GamePad.isUpPressed()) { forward(); btDriving = true; }
+    else if(GamePad.isDownPressed()) { backward(); btDriving = true; }
+    else if(GamePad.isLeftPressed()) { left(); btDriving = true; }
+    else if(GamePad.isRightPressed()) { right(); btDriving = true; }
+    else {
+      if(btDriving) { stopMotors(); btDriving = false; }
+    }
+
+    if(GamePad.isStartPressed() && (now - speedTimer > 500)) { 
+      speedTimer = now;
+      if(manualEStopActive) {
+        manualEStopActive = false;
+        emergencyStop = false;
+      } else {
+        manualEStopActive = true;
+        triggerEmergencyStop(); 
+        btDriving = false;
+      }
+    }
+    if(GamePad.isTrianglePressed() && (now - speedTimer > 150)) {
+      speedTimer = now;
+      motorSpeed += 5;
+      if(motorSpeed > 255) motorSpeed = 255;
+      if(robotState != STOPPED) { ledcWrite(PWM_CHANNEL_A, motorSpeed); ledcWrite(PWM_CHANNEL_B, motorSpeed); }
+    }
+    if(GamePad.isCrossPressed() && (now - speedTimer > 150)) {
+      speedTimer = now;
+      motorSpeed -= 5;
+      if(motorSpeed < 0) motorSpeed = 0;
+      if(robotState != STOPPED) { ledcWrite(PWM_CHANNEL_A, motorSpeed); ledcWrite(PWM_CHANNEL_B, motorSpeed); }
+    }
+  } else {
+    if (btDriving) {
+      stopMotors();
+      btDriving = false;
+    }
+  }
+
+  // ================= SENSOR READINGS & FAILSAFES =================
+  if (now - lastSensorPoll >= 50) {
+    lastSensorPoll = now;
+
+    float rawVoltage = ina219.getBusVoltage_V() + (ina219.getShuntVoltage_mV() / 1000.0);
+    
+    if (!isnan(rawVoltage) && rawVoltage > 0.5 && rawVoltage < 25.0) {
+      lastValidSensorTime = now;
+      voltage = rawVoltage;
+      current_mA = ina219.getCurrent_mA();
+      power_mW = ina219.getPower_mW();
+
+      volSamples[volIndex] = voltage;
+      volIndex++;
+      if (volIndex >= NUM_SAMPLES) {
+        volIndex = 0;
+        volFilled = true;
+      }
+      
+      float sum = 0;
+      int count = volFilled ? NUM_SAMPLES : (volIndex > 0 ? volIndex : 1);
+      for (int i = 0; i < count; i++) sum += volSamples[i];
+      filteredVoltage = sum / count;
+    } 
+
+    if (now - lastValidSensorTime > 2000) {
+      batteryWarning = "🚨 SENSOR FAIL";
+      triggerEmergencyStop(); 
+    }
+  }
+
+  // ================= DELAYED LOW VOLTAGE CUT OFF =================
+  if(filteredVoltage < 9.0) {
+    if (!isLowVoltageTimerRunning) {
+      isLowVoltageTimerRunning = true;
+      lowVoltageStartTime = now; 
+    } 
+    else if (now - lowVoltageStartTime >= 3000) { 
+      if (!emergencyStop && !manualEStopActive) triggerEmergencyStop();
+    }
+  } else {
+    isLowVoltageTimerRunning = false;
+  }
+
+  // ================= BATTERY & LED LOGIC =================
+  if(now - lastBatteryUpdate > 5000) {
+    lastBatteryUpdate = now;
+
+    // Piecewise Li-ion 3S discharge mapping
+    if (filteredVoltage >= 12.6) batteryPercent = 100;
+    else if (filteredVoltage >= 12.0) batteryPercent = map(filteredVoltage*100, 1200, 1260, 50, 100);
+    else if (filteredVoltage >= 11.1) batteryPercent = map(filteredVoltage*100, 1110, 1200, 15, 50);
+    else if (filteredVoltage >= 9.0) batteryPercent = map(filteredVoltage*100, 900, 1110, 0, 15);
+    else batteryPercent = 0;
+    
+    batteryPercent = constrain(batteryPercent, 0, 100);
+  }
+
+  // Physical LEDs and Status Mapping (11.7V / 10.8V thresholds)
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(YELLOW_LED, LOW);
+  digitalWrite(RED_LED, LOW);
+
+  if(filteredVoltage >= 11.7) {
+    batteryStatus = "🟢 Good Charge";
+    digitalWrite(GREEN_LED, HIGH);
+  } 
+  else if(filteredVoltage >= 10.8) {
+    batteryStatus = "🟡 Medium Charge";
+    digitalWrite(YELLOW_LED, HIGH);
+  } 
+  else {
+    batteryStatus = "🔴 Charge Now";
+    digitalWrite(RED_LED, HIGH);
+  }
+
+  if(current_mA > 300) {
+    chargeStatus = "⚡ Charging";
+  }
+  else if(current_mA < -300) {
+    chargeStatus = "🔋 Discharging";
+  }
+  else {
+    chargeStatus = "⏸ Idle";
+  }
+
+  if(batteryPercent >= 75) batteryIcon = "🔋 100%";
+  else if(batteryPercent >= 50) batteryIcon = "🔋 75%";
+  else if(batteryPercent >= 25) batteryIcon = "🔋 50%";
+  else if(batteryPercent >= 10) batteryIcon = "🔋 25%";
+  else batteryIcon = "🪫 Low";
+
+  if (manualEStopActive) batteryWarning = "🚨 MANUAL E-STOP";
+  else if (now - lastValidSensorTime > 2000) batteryWarning = "🚨 SENSOR FAIL";
+  else if (isLowVoltageTimerRunning && now - lowVoltageStartTime >= 3000) batteryWarning = "🚨 VOLTAGE CUT OFF";
+  else if (batteryPercent < 10) batteryWarning = "🚨 CRITICAL BATTERY";
+  else if (batteryPercent < 20) batteryWarning = "⚠ LOW BATTERY";
+  else batteryWarning = "";
+
+  // ================= ALTERNATING LCD UI =================
+  static unsigned long lastScreenSwitch = 0;
+  static int lcdScreen = 0;
+  
+  if (now - lastScreenSwitch >= 3000) {
+    lastScreenSwitch = now;
+    lcdScreen = (lcdScreen == 0) ? 1 : 0;
+  }
+
+  static unsigned long lastLCDUpdate = 0;
+  if (now - lastLCDUpdate >= 500) {
+    lastLCDUpdate = now;
+    
+    if (lcdScreen == 0) {
+      char line1[17];
+      snprintf(line1, sizeof(line1), "V:%.1fV B:%d%%   ", filteredVoltage, batteryPercent);
+      lcd.setCursor(0, 0);
+      lcd.print(line1);
+
+      char line2[17];
+      if (current_mA > 300) snprintf(line2, sizeof(line2), "Charging        ");
+      else if (current_mA < -300) snprintf(line2, sizeof(line2), "Discharging     ");
+      else snprintf(line2, sizeof(line2), "Idle            ");
+      
+      lcd.setCursor(0, 1);
+      lcd.print(line2);
+    } 
+    else {
+      if(WiFi.status() == WL_CONNECTED) {
+        lcd.setCursor(0,0);
+        lcd.print("WiFi Connected  "); 
+        lcd.setCursor(0,1);
+        lcd.print("                ");
+        lcd.setCursor(0,1);
+        lcd.print(WiFi.localIP());
+      } 
+      else {
+        lcd.setCursor(0,0);
+        lcd.print("WiFi Offline    ");
+        lcd.setCursor(0,1);
+        lcd.print("Reconnecting... ");
+      }
+    }
+  }
+}
